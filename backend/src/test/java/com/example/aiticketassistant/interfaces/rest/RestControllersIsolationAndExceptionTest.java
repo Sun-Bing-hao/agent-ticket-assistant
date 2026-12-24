@@ -140,4 +140,42 @@ class RestControllersIsolationAndExceptionTest {
         assertThat(entity.getStatusCode()).isEqualTo(HttpStatus.METHOD_NOT_ALLOWED);
         assertThat(entity.getBody()).containsEntry("code", "HTTP_405");
     }
+
+    @Test
+    void orderConfirmationReturns409ConflictWhenDistributedLockBusy() {
+        com.example.aiticketassistant.application.support.DistributedLockPort busyLock =
+                new com.example.aiticketassistant.application.support.DistributedLockPort() {
+                    @Override
+                    public Optional<LockHandle> tryAcquire(String resourceKey, java.time.Duration ttl) {
+                        return Optional.empty();
+                    }
+
+                    @Override
+                    public void release(LockHandle handle) {}
+                };
+        WebTestClient lockedClient = WebTestClient.bindToController(
+                        new OrderConfirmationController(confirmOrderService, new BlockingExecutor(), busyLock))
+                .controllerAdvice(exceptionHandler)
+                .build();
+
+        lockedClient.post()
+                .uri("/assistant/order-confirmations/OCF-1001/confirm")
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue("{\"customerId\":\"CUST-1001\",\"sessionId\":\"sess-1\"}")
+                .exchange()
+                .expectStatus().isEqualTo(HttpStatus.CONFLICT)
+                .expectBody()
+                .jsonPath("$.code").isEqualTo("CONFLICT");
+    }
+
+    @Test
+    void rateLimitExceededMapsTo429WithRetryAfterHeader() {
+        var entity = exceptionHandler.rateLimited(
+                new com.example.aiticketassistant.domain.shared.RateLimitExceededException("Too many requests", 12L),
+                null);
+
+        assertThat(entity.getStatusCode()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS);
+        assertThat(entity.getHeaders().getFirst("Retry-After")).isEqualTo("12");
+        assertThat(entity.getBody()).containsEntry("code", "RATE_LIMITED").containsEntry("retryAfterSeconds", 12L);
+    }
 }

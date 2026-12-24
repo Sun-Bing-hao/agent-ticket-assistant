@@ -1,9 +1,17 @@
 export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || ''
 
-export function assistantStreamUrl(message: string, customerId = 'CUST-1001', orderNo = '') {
+export function assistantStreamUrl(message: string, customerId = 'CUST-1001', orderNo = '', sessionId = '') {
   const params = new URLSearchParams({ message, customerId })
   if (orderNo) params.set('orderNo', orderNo)
+  if (sessionId) params.set('sessionId', sessionId)
   return `${API_BASE_URL}/assistant/stream?${params.toString()}`
+}
+
+export async function clearAssistantSession(sessionId: string) {
+  if (!sessionId) return
+  await fetch(`${API_BASE_URL}/assistant/sessions/${encodeURIComponent(sessionId)}`, {
+    method: 'DELETE'
+  }).catch(() => undefined)
 }
 
 export async function confirmOrderConfirmation(confirmationId: string, customerId: string, sessionId: string) {

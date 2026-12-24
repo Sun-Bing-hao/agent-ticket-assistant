@@ -5,7 +5,13 @@ import java.util.List;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 @ConfigurationProperties(prefix = "assistant")
-public record AssistantProperties(Ai ai, Chroma chroma, Cors cors) {
+public record AssistantProperties(Ai ai, Chroma chroma, Cors cors, Redis redis) {
+    public AssistantProperties {
+        if (redis == null) {
+            redis = Redis.defaults();
+        }
+    }
+
     public record Ai(
             String provider,
             String anthropicApiKey,
@@ -38,4 +44,28 @@ public record AssistantProperties(Ai ai, Chroma chroma, Cors cors) {
     public record Chroma(String baseUrl, String collection) {}
 
     public record Cors(List<String> allowedOrigins) {}
+
+    public record Redis(
+            boolean enabled,
+            String keyPrefix,
+            Duration sessionTtl,
+            int sessionMaxTurns,
+            int rateLimitMaxRequests,
+            Duration rateLimitWindow,
+            Duration productCacheTtl) {
+        public static Redis defaults() {
+            return new Redis(
+                    true,
+                    "ata",
+                    Duration.ofMinutes(30),
+                    5,
+                    15,
+                    Duration.ofMinutes(1),
+                    Duration.ofMinutes(10));
+        }
+
+        public String prefix() {
+            return (keyPrefix == null || keyPrefix.isBlank()) ? "ata" : keyPrefix.trim();
+        }
+    }
 }

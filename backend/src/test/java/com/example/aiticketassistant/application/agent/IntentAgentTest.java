@@ -147,4 +147,26 @@ class IntentAgentTest {
         assertThat(result.toolCalls()).hasSize(1);
         assertThat(result.toolCalls().get(0).tool()).isEqualTo(ToolNames.CREATE_TICKET);
     }
+
+    @Test
+    void resolvesCrossTurnAnaphoraPurchaseFromConversationHistory() {
+        AiClientPort fakeAi = request -> AiResponse.fallback("{} ");
+        IntentAgent agent = new IntentAgent(fakeAi, new ObjectMapper());
+        WorkflowContext context = new WorkflowContext("sess-multi-1", "CUST-1001", null, "帮我买一件它");
+        context.conversationHistory(java.util.List.of(
+                com.example.aiticketassistant.application.memory.ConversationTurn.user("价格刚好699的衣服是什么", null, null),
+                com.example.aiticketassistant.application.memory.ConversationTurn.assistant(
+                        "价格刚好为 ¥699.00 的衣服是羊毛混纺大衣（CLOTH-COAT-009）。",
+                        "KNOWLEDGE_QA",
+                        "CLOTH-COAT-009",
+                        null)));
+
+        IntentResult result = agent.analyze(context, "");
+
+        assertThat(result.toolCalls()).hasSize(1);
+        assertThat(result.toolCalls().get(0).tool()).isEqualTo(ToolNames.CREATE_ORDER);
+        assertThat(result.toolCalls().get(0).arguments())
+                .containsEntry("productId", "CLOTH-COAT-009")
+                .containsEntry("quantity", 1);
+    }
 }

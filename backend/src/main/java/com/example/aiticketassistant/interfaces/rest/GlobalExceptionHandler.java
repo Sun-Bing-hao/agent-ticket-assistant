@@ -1,7 +1,9 @@
 package com.example.aiticketassistant.interfaces.rest;
 
+import com.example.aiticketassistant.domain.shared.ConflictException;
 import com.example.aiticketassistant.domain.shared.DomainException;
 import com.example.aiticketassistant.domain.shared.NotFoundException;
+import com.example.aiticketassistant.domain.shared.RateLimitExceededException;
 import jakarta.validation.ConstraintViolationException;
 import java.time.Instant;
 import java.util.LinkedHashMap;
@@ -11,6 +13,7 @@ import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.MessageSourceResolvable;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.validation.BindException;
@@ -67,6 +70,21 @@ public class GlobalExceptionHandler {
     public Map<String, Object> webInput(ServerWebInputException ex, ServerWebExchange exchange) {
         String message = (ex.getReason() == null || ex.getReason().isBlank()) ? ex.getMessage() : ex.getReason();
         return body("BAD_REQUEST", message, exchange);
+    }
+
+    @ExceptionHandler(ConflictException.class)
+    @ResponseStatus(HttpStatus.CONFLICT)
+    public Map<String, Object> conflict(ConflictException ex, ServerWebExchange exchange) {
+        return body("CONFLICT", ex.getMessage(), exchange);
+    }
+
+    @ExceptionHandler(RateLimitExceededException.class)
+    public ResponseEntity<Map<String, Object>> rateLimited(RateLimitExceededException ex, ServerWebExchange exchange) {
+        Map<String, Object> payload = body("RATE_LIMITED", ex.getMessage(), exchange);
+        payload.put("retryAfterSeconds", ex.retryAfterSeconds());
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header(HttpHeaders.RETRY_AFTER, String.valueOf(ex.retryAfterSeconds()))
+                .body(payload);
     }
 
     @ExceptionHandler({DomainException.class, IllegalArgumentException.class, BindException.class})

@@ -13,3 +13,5 @@ assistant:
   ai:
     provider: fallback
     enable-real-client: false
+  redis:
+    enabled: false

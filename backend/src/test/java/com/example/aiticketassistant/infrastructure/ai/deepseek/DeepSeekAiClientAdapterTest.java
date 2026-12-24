@@ -65,6 +65,7 @@ class DeepSeekAiClientAdapterTest {
                         Duration.ofSeconds(30),
                         false),
                 new AssistantProperties.Chroma("http://localhost:8000", "ai_ticket_knowledge"),
-                new AssistantProperties.Cors(List.of("http://localhost:5173")));
+                new AssistantProperties.Cors(List.of("http://localhost:5173")),
+                AssistantProperties.Redis.defaults());
     }
 }

@@ -1,7 +1,13 @@
 import { create } from 'zustand'
 import type { AgentCard, AssistantEvent, OrderConfirmationPayload, OrderCreationResult, SourceCard, ToolCard } from '../types'
 
+function generateSessionId() {
+  return 'sess-' + Math.random().toString(36).slice(2, 10)
+}
+
 type AssistantState = {
+  sessionId: string
+  historyTurns: number
   connected: boolean
   streaming: boolean
   userMessage: string
@@ -18,6 +24,7 @@ type AssistantState = {
   start: () => void
   stop: () => void
   reset: () => void
+  newSession: () => string
   setOrderCreationResult: (result: OrderCreationResult) => void
   setOrderConfirmationError: (message?: string) => void
   clearOrderConfirmation: () => void
@@ -44,10 +51,12 @@ function toSourceCard(value: unknown): SourceCard {
   }
 }
 
-export const useAssistantStore = create<AssistantState>((set) => ({
+export const useAssistantStore = create<AssistantState>((set, get) => ({
+  sessionId: generateSessionId(),
+  historyTurns: 0,
   connected: false,
   streaming: false,
-  userMessage: '支付成功但订单没生成怎么办',
+  userMessage: '价格刚好699的衣服是什么',
   answer: '',
   events: [],
   agents: initialAgents,
@@ -57,11 +66,33 @@ export const useAssistantStore = create<AssistantState>((set) => ({
   start: () => set({ connected: true, streaming: true, answer: '', events: [], tools: [], sources: [], pendingOrderConfirmation: undefined, orderCreationResult: undefined, orderConfirmationError: undefined, agents: initialAgents }),
   stop: () => set({ connected: false, streaming: false }),
   reset: () => set({ answer: '', events: [], tools: [], sources: [], ticket: undefined, pendingOrderConfirmation: undefined, orderCreationResult: undefined, orderConfirmationError: undefined, agents: initialAgents }),
+  newSession: () => {
+    const previous = get().sessionId
+    set({
+      sessionId: generateSessionId(),
+      historyTurns: 0,
+      connected: false,
+      streaming: false,
+      answer: '',
+      events: [],
+      tools: [],
+      sources: [],
+      ticket: undefined,
+      pendingOrderConfirmation: undefined,
+      orderCreationResult: undefined,
+      orderConfirmationError: undefined,
+      agents: initialAgents
+    })
+    return previous
+  },
   setOrderCreationResult: (result) => set({ orderCreationResult: result, pendingOrderConfirmation: undefined, orderConfirmationError: undefined }),
   setOrderConfirmationError: (message) => set({ orderConfirmationError: message }),
   clearOrderConfirmation: () => set({ pendingOrderConfirmation: undefined, orderConfirmationError: undefined }),
   ingest: (event) => set((state) => {
     const next = { ...state, events: [...state.events, event] }
+    if (event.type === 'workflow_started' && typeof event.payload.historyTurns === 'number') {
+      next.historyTurns = event.payload.historyTurns
+    }
     if (event.type === 'agent_started') {
       next.agents = state.agents.map((agent) => event.message.includes(agent.name.split(' ')[0]) || event.message.includes('并行') ? { ...agent, status: 'running' } : agent)
     }
@@ -91,10 +122,16 @@ export const useAssistantStore = create<AssistantState>((set) => ({
       const delta = event.payload.delta
       const done = event.payload.done
       if (typeof delta === 'string') next.answer = state.answer + delta
-      if (done === true) next.streaming = false
+      if (done === true) {
+        next.streaming = false
+        next.historyTurns = state.historyTurns + 1
+      }
     }
     if (event.type === 'error') {
       next.streaming = false
+      if (!state.answer && event.message) {
+        next.answer = `**请求异常**：${event.message}`
+      }
       next.agents = state.agents.map((agent) => agent.status === 'running' ? { ...agent, status: 'error' } : agent)
     }
     return next

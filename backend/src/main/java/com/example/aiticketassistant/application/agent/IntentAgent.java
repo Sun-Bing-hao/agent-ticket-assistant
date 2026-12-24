@@ -35,12 +35,23 @@ public class IntentAgent {
                 Do not use tools for ordinary Q&A, budget arithmetic, product recommendations, product comparisons, or simple shopping advice.
                 Use CREATE_ORDER only for explicit purchase intent with a trusted productId such as CLOTH-JEANS-003. Never invent price, address, or payment method.
                 """;
+        String history = context.recentHistoryPrompt();
+        String effectiveOrderNo = (context.orderNo() == null || context.orderNo().isBlank())
+                ? context.mostRecentReferencedOrderNo()
+                : context.orderNo();
         String userPrompt = """
                 User message: %s
                 CustomerId: %s
                 OrderNo: %s
+                Recent conversation history:
+                %s
                 Tool metadata: %s
-                """.formatted(context.userMessage(), context.customerId(), context.orderNo(), toolMetadata);
+                """.formatted(
+                context.userMessage(),
+                context.customerId(),
+                effectiveOrderNo == null ? "" : effectiveOrderNo,
+                history.isBlank() ? "(none)" : history,
+                toolMetadata);
         AiResponse response = aiClient.complete(new AiRequest(
                 "IntentAgent",
                 systemPrompt,
@@ -69,7 +80,7 @@ public class IntentAgent {
                     }
                 }
             }
-            List<ToolCall> purchaseCalls = purchaseToolCalls(context.userMessage());
+            List<ToolCall> purchaseCalls = purchaseToolCalls(context.userMessage(), context);
             if (!purchaseCalls.isEmpty()) {
                 return new IntentResult(IntentType.GENERAL_SUPPORT, "安全下单确认", priority, Math.max(confidence, 0.9), purchaseCalls);
             }
@@ -147,7 +158,7 @@ public class IntentAgent {
             calls.add(new ToolCall(ToolNames.QUERY_ORDER, Map.of("customerId", context.customerId())));
             return calls;
         }
-        List<ToolCall> purchaseCalls = purchaseToolCalls(context.userMessage());
+        List<ToolCall> purchaseCalls = purchaseToolCalls(context.userMessage(), context);
         if (!purchaseCalls.isEmpty()) {
             return purchaseCalls;
         }
@@ -189,9 +200,15 @@ public class IntentAgent {
                 || value.contains("展示") && value.contains("订单");
     }
 
-    private List<ToolCall> purchaseToolCalls(String message) {
+    private List<ToolCall> purchaseToolCalls(String message, WorkflowContext context) {
+        if (!hasPurchaseIntent(message)) {
+            return List.of();
+        }
         String productId = extractProductId(message);
-        if (!hasPurchaseIntent(message) || productId == null) {
+        if (productId == null && context != null) {
+            productId = context.mostRecentReferencedProductId();
+        }
+        if (productId == null) {
             return List.of();
         }
         return List.of(new ToolCall(ToolNames.CREATE_ORDER, Map.of(
@@ -212,6 +229,7 @@ public class IntentAgent {
         return !isBudgetQuestion(value)
                 && (containsAny(value,
                 "买一件", "买一条", "买一个", "买一套", "买两件", "买2件", "买3件",
+                "买这件", "买那件", "买这款", "买它", "就买它", "就买这件",
                 "我要买", "我想买", "想买", "要买", "帮我买", "给我买",
                 "购买", "立即购买", "下单", "帮我下单", "我要下单", "创建订单", "确认下单",
                 "来一件", "来一条", "来一个", "来一套", "入手", "拿一件", "拿一条", "拿一个")

@@ -7,6 +7,8 @@ import com.example.aiticketassistant.application.agent.IntentResult;
 import com.example.aiticketassistant.application.agent.KnowledgeAgent;
 import com.example.aiticketassistant.application.agent.OrderAgent;
 import com.example.aiticketassistant.application.assembler.AssistantResponseAssembler;
+import com.example.aiticketassistant.application.memory.ConversationMemoryPort;
+import com.example.aiticketassistant.application.memory.ConversationTurn;
 import com.example.aiticketassistant.application.support.BlockingExecutor;
 import com.example.aiticketassistant.application.tool.ToolDispatcher;
 import com.example.aiticketassistant.application.tool.ToolMetadata;
@@ -15,11 +17,13 @@ import com.example.aiticketassistant.application.tool.ToolRegistry;
 import com.example.aiticketassistant.application.tool.ToolResult;
 import com.example.aiticketassistant.application.workflow.WorkflowContext;
 import com.example.aiticketassistant.application.workflow.WorkflowStep;
+import com.example.aiticketassistant.infrastructure.config.AssistantProperties;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
@@ -33,6 +37,19 @@ import reactor.core.publisher.Mono;
 public class AssistantWorkflowService {
     private static final Logger log = LoggerFactory.getLogger(AssistantWorkflowService.class);
     private static final Pattern ORDER_NO_PATTERN = Pattern.compile("\\bORD-[A-Za-z0-9-]+\\b");
+    private static final Pattern PRODUCT_ID_PATTERN = Pattern.compile("\\bCLOTH-[A-Z]+-\\d{3}\\b");
+    private static final ConversationMemoryPort NOOP_MEMORY = new ConversationMemoryPort() {
+        @Override
+        public List<ConversationTurn> recentMessages(String sessionId, int maxMessages) {
+            return List.of();
+        }
+
+        @Override
+        public void appendExchange(String sessionId, ConversationTurn userTurn, ConversationTurn assistantTurn) {}
+
+        @Override
+        public void clear(String sessionId) {}
+    };
 
     private final IntentAgent intentAgent;
     private final OrderAgent orderAgent;
@@ -42,18 +59,34 @@ public class AssistantWorkflowService {
     private final AssistantResponseAssembler responseAssembler;
     private final AiClientPort aiClient;
     private final BlockingExecutor blockingExecutor;
+    private final ConversationMemoryPort conversationMemory;
+    private final int maxHistoryMessages;
 
     public AssistantWorkflowService(IntentAgent intentAgent, OrderAgent orderAgent, KnowledgeAgent knowledgeAgent,
                                     ToolDispatcher toolDispatcher, ToolRegistry toolRegistry,
                                     AssistantResponseAssembler responseAssembler, AiClientPort aiClient) {
-        this(intentAgent, orderAgent, knowledgeAgent, toolDispatcher, toolRegistry, responseAssembler, aiClient, new BlockingExecutor());
+        this(intentAgent, orderAgent, knowledgeAgent, toolDispatcher, toolRegistry, responseAssembler,
+                aiClient, new BlockingExecutor(), NOOP_MEMORY, 10);
     }
 
     @Autowired
     public AssistantWorkflowService(IntentAgent intentAgent, OrderAgent orderAgent, KnowledgeAgent knowledgeAgent,
                                     ToolDispatcher toolDispatcher, ToolRegistry toolRegistry,
                                     AssistantResponseAssembler responseAssembler, AiClientPort aiClient,
-                                    BlockingExecutor blockingExecutor) {
+                                    BlockingExecutor blockingExecutor,
+                                    ConversationMemoryPort conversationMemory,
+                                    AssistantProperties properties) {
+        this(intentAgent, orderAgent, knowledgeAgent, toolDispatcher, toolRegistry, responseAssembler,
+                aiClient, blockingExecutor, conversationMemory,
+                Math.max(2, (properties == null ? 5 : properties.redis().sessionMaxTurns()) * 2));
+    }
+
+    public AssistantWorkflowService(IntentAgent intentAgent, OrderAgent orderAgent, KnowledgeAgent knowledgeAgent,
+                                    ToolDispatcher toolDispatcher, ToolRegistry toolRegistry,
+                                    AssistantResponseAssembler responseAssembler, AiClientPort aiClient,
+                                    BlockingExecutor blockingExecutor,
+                                    ConversationMemoryPort conversationMemory,
+                                    int maxHistoryMessages) {
         this.intentAgent = intentAgent;
         this.orderAgent = orderAgent;
         this.knowledgeAgent = knowledgeAgent;
@@ -62,12 +95,15 @@ public class AssistantWorkflowService {
         this.responseAssembler = responseAssembler;
         this.aiClient = aiClient;
         this.blockingExecutor = blockingExecutor;
+        this.conversationMemory = conversationMemory == null ? NOOP_MEMORY : conversationMemory;
+        this.maxHistoryMessages = Math.max(2, maxHistoryMessages);
     }
 
     public Flux<AssistantEvent> stream(AssistantRequest request) {
         return Flux.defer(() -> {
             WorkflowContext context = new WorkflowContext(request.sessionId(), request.customerId(), request.orderNo(), request.message());
-            return runWorkflow(context)
+            return loadConversationHistory(context)
+                    .flatMapMany(history -> runWorkflow(context))
                     .onErrorResume(ex -> {
                         log.error("Assistant workflow failed for session={} trace={}: {}",
                                 context.sessionId(), context.trace().traceId(), ex.getMessage(), ex);
@@ -82,6 +118,14 @@ public class AssistantWorkflowService {
         });
     }
 
+    private Mono<List<ConversationTurn>> loadConversationHistory(WorkflowContext context) {
+        return blockingExecutor.execute(() -> {
+            List<ConversationTurn> history = conversationMemory.recentMessages(context.sessionId(), maxHistoryMessages);
+            context.conversationHistory(history);
+            return history;
+        });
+    }
+
     private Flux<AssistantEvent> runWorkflow(WorkflowContext context) {
         if (!shouldUseAgentWorkflow(context.userMessage())) {
             return runDirectQwen(context);
@@ -90,7 +134,8 @@ public class AssistantWorkflowService {
                 Flux.just(
                         AssistantEvent.of(AssistantEventType.WORKFLOW_STARTED, "Workflow started", Map.of(
                                 "traceId", context.trace().traceId(),
-                                "sessionId", context.sessionId())),
+                                "sessionId", context.sessionId(),
+                                "historyTurns", context.conversationHistory().size() / 2)),
                         AssistantEvent.of(AssistantEventType.AGENT_STARTED, "Intent Agent 正在识别意图", Map.of("agent", "IntentAgent"))),
                 runIntentAgent(context).flatMapMany(intent -> Flux.concat(
                         runTools(context, intent),
@@ -140,13 +185,63 @@ public class AssistantWorkflowService {
                         .flatMapMany(tuple -> {
                             String orderAnalysis = tuple.getT1();
                             String knowledgeAnswer = tuple.getT2();
-                            return Flux.concat(
-                                    contextEvents(context, needsOrderAnalysis, needsKnowledgeAnswer, orderAnalysis, knowledgeAnswer),
-                                    streamText(responseAssembler.assemble(context, orderAnalysis, knowledgeAnswer)),
-                                    Flux.just(AssistantEvent.of(AssistantEventType.TRACE, "Workflow trace", Map.of(
-                                            "traceId", context.trace().traceId(),
-                                            "steps", context.trace().steps()))));
+                            String finalText = responseAssembler.assemble(context, orderAnalysis, knowledgeAnswer);
+                            return recordConversationExchange(context, finalText)
+                                    .thenMany(Flux.concat(
+                                            contextEvents(context, needsOrderAnalysis, needsKnowledgeAnswer, orderAnalysis, knowledgeAnswer),
+                                            streamText(finalText),
+                                            Flux.just(AssistantEvent.of(AssistantEventType.TRACE, "Workflow trace", Map.of(
+                                                    "traceId", context.trace().traceId(),
+                                                    "steps", context.trace().steps())))));
                         }));
+    }
+
+    private Mono<Void> recordConversationExchange(WorkflowContext context, String finalAnswer) {
+        return blockingExecutor.execute(() -> {
+            String userProduct = extractFirstMatch(PRODUCT_ID_PATTERN, context.userMessage());
+            String assistantProduct = resolveReferencedProduct(context, finalAnswer, userProduct);
+            String userOrder = context.orderNo() != null && !context.orderNo().isBlank()
+                    ? context.orderNo()
+                    : extractFirstMatch(ORDER_NO_PATTERN, context.userMessage());
+            String assistantOrder = userOrder != null ? userOrder : extractFirstMatch(ORDER_NO_PATTERN, finalAnswer);
+            String intentName = context.intent() == null ? "DIRECT_QA" : context.intent().intent().name();
+
+            conversationMemory.appendExchange(
+                    context.sessionId(),
+                    ConversationTurn.user(context.userMessage(), userProduct, userOrder),
+                    ConversationTurn.assistant(finalAnswer, intentName, assistantProduct, assistantOrder));
+            return null;
+        }).then();
+    }
+
+    private String resolveReferencedProduct(WorkflowContext context, String finalAnswer, String fallbackProduct) {
+        for (ToolResult result : context.toolResults()) {
+            if (result.success() && ToolNames.CREATE_ORDER.equals(result.tool()) && result.data() instanceof Map<?, ?> data) {
+                Object pid = data.get("productId");
+                if (pid != null && !String.valueOf(pid).isBlank()) {
+                    return String.valueOf(pid);
+                }
+            }
+        }
+        String fromAnswer = extractFirstMatch(PRODUCT_ID_PATTERN, finalAnswer);
+        if (fromAnswer != null) {
+            return fromAnswer;
+        }
+        if (!context.knowledgeResults().isEmpty()) {
+            String fromTopChunk = extractFirstMatch(PRODUCT_ID_PATTERN, context.knowledgeResults().get(0).chunk().content());
+            if (fromTopChunk != null) {
+                return fromTopChunk;
+            }
+        }
+        return fallbackProduct != null ? fallbackProduct : context.mostRecentReferencedProductId();
+    }
+
+    private String extractFirstMatch(Pattern pattern, String text) {
+        if (text == null || text.isBlank()) {
+            return null;
+        }
+        Matcher matcher = pattern.matcher(text);
+        return matcher.find() ? matcher.group() : null;
     }
 
     private Flux<AssistantEvent> contextAgentStartedEvents(boolean needsOrderAnalysis, boolean needsKnowledgeAnswer) {
@@ -229,18 +324,23 @@ public class AssistantWorkflowService {
     }
 
     private Flux<AssistantEvent> runDirectQwen(WorkflowContext context) {
+        String history = context.recentHistoryPrompt();
+        String userPrompt = history.isBlank()
+                ? "User message: %s".formatted(context.userMessage())
+                : "User message: %s\nRecent conversation history:\n%s".formatted(context.userMessage(), history);
         return blockingExecutor.execute(() -> aiClient.complete(new AiRequest(
                         "DirectQwen",
                         """
                                 你是电商客服助手。直接回答普通问答、预算计算、简单商品推理和通用售后知识。
+                                如果存在多轮对话历史（Recent conversation history），请结合上下文理解用户的代词指代（如“它”、“这件”）。
                                 不要声称已经查询用户订单、账户、地址、支付方式，也不要声称已经下单、改购物车、退款、取消订单或创建工单。
                                 如果用户要求真实业务动作或查询个人数据，请提示需要进入业务流程。
                                 """,
-                        "User message: %s".formatted(context.userMessage()),
+                        userPrompt,
                         Map.of("customerId", context.customerId(), "orderNo", context.orderNo() == null ? "" : context.orderNo()),
                         false))
                 .text())
-                .flatMapMany(this::streamText);
+                .flatMapMany(answer -> recordConversationExchange(context, answer).thenMany(streamText(answer)));
     }
 
     private boolean shouldUseAgentWorkflow(String message) {
@@ -266,6 +366,7 @@ public class AssistantWorkflowService {
         return !isBudgetQuestion(value)
                 && containsAny(value,
                 "买一件", "买一条", "买一个", "买一套", "买两件", "买2件", "买3件",
+                "买这件", "买那件", "买这款", "买它", "就买它", "就买这件",
                 "我要买", "我想买", "想买", "要买", "帮我买", "给我买",
                 "购买", "立即购买", "下单", "帮我下单", "我要下单", "创建订单", "确认下单",
                 "来一件", "来一条", "来一个", "来一套", "入手", "拿一件", "拿一条", "拿一个");
