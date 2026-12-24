@@ -10,17 +10,28 @@ public record AssistantProperties(Ai ai, Chroma chroma, Cors cors) {
             String provider,
             String anthropicApiKey,
             String qwenApiKey,
+            String deepseekApiKey,
+            String deepseekBaseUrl,
+            String deepseekModel,
             String model,
             String qwenModel,
             long maxTokens,
             Duration timeout,
             boolean enableRealClient) {
         public boolean hasApiKey() {
-            return anthropicApiKey != null && !anthropicApiKey.isBlank();
+            return isConfiguredKey(anthropicApiKey);
         }
 
         public boolean hasQwenApiKey() {
-            return qwenApiKey != null && !qwenApiKey.isBlank();
+            return isConfiguredKey(qwenApiKey);
+        }
+
+        public boolean hasDeepseekApiKey() {
+            return isConfiguredKey(deepseekApiKey);
+        }
+
+        public static boolean isConfiguredKey(String key) {
+            return key != null && !key.isBlank() && !key.trim().startsWith("replace-with-");
         }
     }
 

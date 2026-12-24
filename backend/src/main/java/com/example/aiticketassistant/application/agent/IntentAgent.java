@@ -52,7 +52,7 @@ public class IntentAgent {
 
     private IntentResult parseOrFallback(String json, WorkflowContext context) {
         try {
-            JsonNode root = objectMapper.readTree(json);
+            JsonNode root = objectMapper.readTree(cleanJson(json));
             IntentType intent = IntentType.valueOf(root.path("intent").asText("GENERAL_SUPPORT"));
             TicketPriority priority = TicketPriority.normalize(root.path("priority").asText("MEDIUM"));
             String title = root.path("title").asText(defaultTitle(context.userMessage()));
@@ -84,6 +84,29 @@ public class IntentAgent {
             String title = defaultTitle(context.userMessage());
             return new IntentResult(intent, title, priority, 0.55, heuristicToolCalls(intent, title, priority, context));
         }
+    }
+
+    private String cleanJson(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String trimmed = raw.trim();
+        if (trimmed.startsWith("```")) {
+            int firstNewline = trimmed.indexOf('\n');
+            if (firstNewline > 0) {
+                trimmed = trimmed.substring(firstNewline + 1);
+            }
+            if (trimmed.endsWith("```")) {
+                trimmed = trimmed.substring(0, trimmed.length() - 3);
+            }
+            trimmed = trimmed.trim();
+        }
+        int firstBrace = trimmed.indexOf('{');
+        int lastBrace = trimmed.lastIndexOf('}');
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+            return trimmed.substring(firstBrace, lastBrace + 1);
+        }
+        return trimmed;
     }
 
     private ToolCall normalizeToolCall(ToolCall call, String message) {

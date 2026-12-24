@@ -2,6 +2,8 @@ server:
   port: ${SERVER_PORT:8080}
 
 spring:
+  config:
+    import: optional:file:.env[.properties],optional:file:../.env[.properties]
   application:
     name: ai-ticket-assistant
   datasource:
@@ -36,13 +38,16 @@ assistant:
     provider: ${AI_PROVIDER:fallback}
     anthropic-api-key: ${ANTHROPIC_API_KEY:}
     qwen-api-key: ${QWEN_API_KEY:}
+    deepseek-api-key: ${DEEPSEEK_API_KEY:}
+    deepseek-base-url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com}
+    deepseek-model: ${DEEPSEEK_MODEL:deepseek-chat}
     model: ${ANTHROPIC_MODEL:claude-opus-4-7}
     qwen-model: ${QWEN_MODEL:qwen-plus}
-    max-tokens: ${ANTHROPIC_MAX_TOKENS:16000}
-    timeout: ${ANTHROPIC_TIMEOUT:PT30S}
+    max-tokens: ${AI_MAX_TOKENS:${ANTHROPIC_MAX_TOKENS:4096}}
+    timeout: ${AI_TIMEOUT:${ANTHROPIC_TIMEOUT:PT30S}}
     enable-real-client: ${ANTHROPIC_ENABLE_REAL_CLIENT:false}
   chroma:
     base-url: ${CHROMA_BASE_URL:http://localhost:8000}
     collection: ${CHROMA_COLLECTION:ai_ticket_knowledge}
   cors:
-    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173,http://127.0.0.1:5173}
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173,http://127.0.0.1:5173,http://localhost:15173,http://127.0.0.1:15173}

@@ -127,4 +127,24 @@ class IntentAgentTest {
         assertThat(result.toolCalls().get(0).tool()).isEqualTo(ToolNames.QUERY_ORDER);
         assertThat(result.toolCalls().get(0).arguments()).containsEntry("customerId", "CUST-1001");
     }
+
+    @Test
+    void parsesMarkdownFencedJsonFromDeepSeek() {
+        AiClientPort fakeAi = request -> new AiResponse("""
+                ```json
+                {"intent":"CREATE_TICKET","title":"支付扣款异常","priority":"HIGH","confidence":0.92,"tool_calls":[{"tool":"CREATE_TICKET","arguments":{"customerId":"CUST-1001","title":"支付扣款异常","description":"微信扣款未出单","priority":"HIGH"}}]}
+                ```
+                """, java.util.Map.of("provider", "deepseek"), false);
+        IntentAgent agent = new IntentAgent(fakeAi, new ObjectMapper());
+
+        IntentResult result = agent.analyze(
+                new WorkflowContext("s", "CUST-1001", null, "帮我创建支付失败工单"),
+                "");
+
+        assertThat(result.intent()).isEqualTo(IntentType.CREATE_TICKET);
+        assertThat(result.title()).isEqualTo("支付扣款异常");
+        assertThat(result.confidence()).isEqualTo(0.92);
+        assertThat(result.toolCalls()).hasSize(1);
+        assertThat(result.toolCalls().get(0).tool()).isEqualTo(ToolNames.CREATE_TICKET);
+    }
 }

@@ -11,4 +11,5 @@ spring:
     enabled: false
 assistant:
   ai:
+    provider: fallback
     enable-real-client: false
