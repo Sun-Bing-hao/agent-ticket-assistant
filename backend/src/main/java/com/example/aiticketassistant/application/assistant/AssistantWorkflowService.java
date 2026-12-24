@@ -2,12 +2,12 @@ package com.example.aiticketassistant.application.assistant;
 
 import com.example.aiticketassistant.application.agent.AiClientPort;
 import com.example.aiticketassistant.application.agent.AiRequest;
-import com.example.aiticketassistant.application.agent.AiResponse;
 import com.example.aiticketassistant.application.agent.IntentAgent;
 import com.example.aiticketassistant.application.agent.IntentResult;
 import com.example.aiticketassistant.application.agent.KnowledgeAgent;
 import com.example.aiticketassistant.application.agent.OrderAgent;
 import com.example.aiticketassistant.application.assembler.AssistantResponseAssembler;
+import com.example.aiticketassistant.application.support.BlockingExecutor;
 import com.example.aiticketassistant.application.tool.ToolDispatcher;
 import com.example.aiticketassistant.application.tool.ToolMetadata;
 import com.example.aiticketassistant.application.tool.ToolNames;
@@ -22,13 +22,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
-import reactor.core.scheduler.Schedulers;
-import org.springframework.stereotype.Service;
 
 @Service
 public class AssistantWorkflowService {
+    private static final Logger log = LoggerFactory.getLogger(AssistantWorkflowService.class);
     private static final Pattern ORDER_NO_PATTERN = Pattern.compile("\\bORD-[A-Za-z0-9-]+\\b");
 
     private final IntentAgent intentAgent;
@@ -38,10 +41,19 @@ public class AssistantWorkflowService {
     private final ToolRegistry toolRegistry;
     private final AssistantResponseAssembler responseAssembler;
     private final AiClientPort aiClient;
+    private final BlockingExecutor blockingExecutor;
 
     public AssistantWorkflowService(IntentAgent intentAgent, OrderAgent orderAgent, KnowledgeAgent knowledgeAgent,
                                     ToolDispatcher toolDispatcher, ToolRegistry toolRegistry,
                                     AssistantResponseAssembler responseAssembler, AiClientPort aiClient) {
+        this(intentAgent, orderAgent, knowledgeAgent, toolDispatcher, toolRegistry, responseAssembler, aiClient, new BlockingExecutor());
+    }
+
+    @Autowired
+    public AssistantWorkflowService(IntentAgent intentAgent, OrderAgent orderAgent, KnowledgeAgent knowledgeAgent,
+                                    ToolDispatcher toolDispatcher, ToolRegistry toolRegistry,
+                                    AssistantResponseAssembler responseAssembler, AiClientPort aiClient,
+                                    BlockingExecutor blockingExecutor) {
         this.intentAgent = intentAgent;
         this.orderAgent = orderAgent;
         this.knowledgeAgent = knowledgeAgent;
@@ -49,13 +61,24 @@ public class AssistantWorkflowService {
         this.toolRegistry = toolRegistry;
         this.responseAssembler = responseAssembler;
         this.aiClient = aiClient;
+        this.blockingExecutor = blockingExecutor;
     }
 
     public Flux<AssistantEvent> stream(AssistantRequest request) {
         return Flux.defer(() -> {
             WorkflowContext context = new WorkflowContext(request.sessionId(), request.customerId(), request.orderNo(), request.message());
             return runWorkflow(context)
-                    .onErrorResume(ex -> Flux.just(AssistantEvent.of(AssistantEventType.ERROR, ex.getMessage(), Map.of("error", ex.getClass().getSimpleName()))));
+                    .onErrorResume(ex -> {
+                        log.error("Assistant workflow failed for session={} trace={}: {}",
+                                context.sessionId(), context.trace().traceId(), ex.getMessage(), ex);
+                        String safeMessage = (ex.getMessage() == null || ex.getMessage().isBlank())
+                                ? "系统处理请求时发生异常，请稍后重试"
+                                : ex.getMessage();
+                        return Flux.just(AssistantEvent.of(
+                                AssistantEventType.ERROR,
+                                safeMessage,
+                                Map.of("error", ex.getClass().getSimpleName(), "traceId", context.trace().traceId())));
+                    });
         });
     }
 
@@ -75,14 +98,13 @@ public class AssistantWorkflowService {
     }
 
     private Mono<IntentResult> runIntentAgent(WorkflowContext context) {
-        return Mono.fromCallable(() -> {
-                    WorkflowStep intentStep = context.trace().startStep("IntentAgent", "agent", Map.of("message", context.userMessage()));
-                    IntentResult intent = intentAgent.analyze(context, toolMetadataJson());
-                    context.intent(intent);
-                    context.trace().complete(intentStep, Map.of("intent", intent.intent().name(), "confidence", intent.confidence()));
-                    return intent;
-                })
-                .subscribeOn(Schedulers.boundedElastic());
+        return blockingExecutor.execute(() -> {
+            WorkflowStep intentStep = context.trace().startStep("IntentAgent", "agent", Map.of("message", context.userMessage()));
+            IntentResult intent = intentAgent.analyze(context, toolMetadataJson());
+            context.intent(intent);
+            context.trace().complete(intentStep, Map.of("intent", intent.intent().name(), "confidence", intent.confidence()));
+            return intent;
+        });
     }
 
     private Flux<AssistantEvent> runTools(WorkflowContext context, IntentResult intent) {
@@ -100,13 +122,12 @@ public class AssistantWorkflowService {
         events.add(AssistantEvent.of(AssistantEventType.AGENT_STARTED, "ToolDispatcher 正在执行工具", Map.of("toolCount", intent.toolCalls().size())));
         return Flux.concat(
                 Flux.fromIterable(events),
-                Mono.fromCallable(() -> {
+                blockingExecutor.execute(() -> {
                             WorkflowStep toolStep = context.trace().startStep("ToolDispatcher", "tool", Map.of("count", intent.toolCalls().size()));
                             List<ToolResult> results = toolDispatcher.dispatchAll(intent.toolCalls(), context);
                             context.trace().complete(toolStep, Map.of("results", results));
                             return results;
                         })
-                        .subscribeOn(Schedulers.boundedElastic())
                         .flatMapMany(results -> Flux.fromIterable(toolEvents(results))));
     }
 
@@ -115,14 +136,17 @@ public class AssistantWorkflowService {
         boolean needsKnowledgeAnswer = hasSuccessfulToolResult(context, ToolNames.SEARCH_KNOWLEDGE);
         return Flux.concat(
                 contextAgentStartedEvents(needsOrderAnalysis, needsKnowledgeAnswer),
-                runOrderAgent(context, needsOrderAnalysis)
-                        .flatMapMany(orderAnalysis -> runKnowledgeAgent(context, needsKnowledgeAnswer)
-                                .flatMapMany(knowledgeAnswer -> Flux.concat(
-                                        contextEvents(context, needsOrderAnalysis, needsKnowledgeAnswer, orderAnalysis, knowledgeAnswer),
-                                        streamText(responseAssembler.assemble(context, orderAnalysis, knowledgeAnswer)),
-                                        Flux.just(AssistantEvent.of(AssistantEventType.TRACE, "Workflow trace", Map.of(
-                                                "traceId", context.trace().traceId(),
-                                                "steps", context.trace().steps())))))));
+                Mono.zip(runOrderAgent(context, needsOrderAnalysis), runKnowledgeAgent(context, needsKnowledgeAnswer))
+                        .flatMapMany(tuple -> {
+                            String orderAnalysis = tuple.getT1();
+                            String knowledgeAnswer = tuple.getT2();
+                            return Flux.concat(
+                                    contextEvents(context, needsOrderAnalysis, needsKnowledgeAnswer, orderAnalysis, knowledgeAnswer),
+                                    streamText(responseAssembler.assemble(context, orderAnalysis, knowledgeAnswer)),
+                                    Flux.just(AssistantEvent.of(AssistantEventType.TRACE, "Workflow trace", Map.of(
+                                            "traceId", context.trace().traceId(),
+                                            "steps", context.trace().steps()))));
+                        }));
     }
 
     private Flux<AssistantEvent> contextAgentStartedEvents(boolean needsOrderAnalysis, boolean needsKnowledgeAnswer) {
@@ -137,7 +161,8 @@ public class AssistantWorkflowService {
                 agents.add("KnowledgeAgent");
                 events.add(AssistantEvent.of(AssistantEventType.AGENT_STARTED, "Knowledge Agent 正在检索并生成回答", Map.of("agent", "KnowledgeAgent")));
             }
-            events.add(0, AssistantEvent.of(AssistantEventType.AGENT_STARTED, "上下文 Agent 正在分析", Map.of("agents", agents)));
+            String headline = (needsOrderAnalysis && needsKnowledgeAnswer) ? "上下文 Agent 正在并行分析" : "上下文 Agent 正在分析";
+            events.add(0, AssistantEvent.of(AssistantEventType.AGENT_STARTED, headline, Map.of("agents", agents)));
         }
         return Flux.fromIterable(events);
     }
@@ -160,26 +185,24 @@ public class AssistantWorkflowService {
         if (!enabled) {
             return Mono.just("");
         }
-        return Mono.fromCallable(() -> {
-                    WorkflowStep orderStep = context.trace().startStep("OrderAgent", "agent", Map.of("tool", ToolNames.QUERY_ORDER));
-                    String orderAnalysis = orderAgent.analyze(context);
-                    context.trace().complete(orderStep, Map.of("summary", orderAnalysis));
-                    return orderAnalysis;
-                })
-                .subscribeOn(Schedulers.boundedElastic());
+        return blockingExecutor.execute(() -> {
+            WorkflowStep orderStep = context.trace().startStep("OrderAgent", "agent", Map.of("tool", ToolNames.QUERY_ORDER));
+            String orderAnalysis = orderAgent.analyze(context);
+            context.trace().complete(orderStep, Map.of("summary", orderAnalysis));
+            return orderAnalysis == null ? "" : orderAnalysis;
+        });
     }
 
     private Mono<String> runKnowledgeAgent(WorkflowContext context, boolean enabled) {
         if (!enabled) {
             return Mono.just("");
         }
-        return Mono.fromCallable(() -> {
-                    WorkflowStep knowledgeStep = context.trace().startStep("KnowledgeAgent", "agent", Map.of("tool", ToolNames.SEARCH_KNOWLEDGE));
-                    String knowledgeAnswer = knowledgeAgent.synthesize(context);
-                    context.trace().complete(knowledgeStep, Map.of("summary", knowledgeAnswer));
-                    return knowledgeAnswer;
-                })
-                .subscribeOn(Schedulers.boundedElastic());
+        return blockingExecutor.execute(() -> {
+            WorkflowStep knowledgeStep = context.trace().startStep("KnowledgeAgent", "agent", Map.of("tool", ToolNames.SEARCH_KNOWLEDGE));
+            String knowledgeAnswer = knowledgeAgent.synthesize(context);
+            context.trace().complete(knowledgeStep, Map.of("summary", knowledgeAnswer));
+            return knowledgeAnswer == null ? "" : knowledgeAnswer;
+        });
     }
 
     private List<AssistantEvent> toolEvents(List<ToolResult> results) {
@@ -206,7 +229,7 @@ public class AssistantWorkflowService {
     }
 
     private Flux<AssistantEvent> runDirectQwen(WorkflowContext context) {
-        return Mono.fromCallable(() -> aiClient.complete(new AiRequest(
+        return blockingExecutor.execute(() -> aiClient.complete(new AiRequest(
                         "DirectQwen",
                         """
                                 你是电商客服助手。直接回答普通问答、预算计算、简单商品推理和通用售后知识。
@@ -217,7 +240,6 @@ public class AssistantWorkflowService {
                         Map.of("customerId", context.customerId(), "orderNo", context.orderNo() == null ? "" : context.orderNo()),
                         false))
                 .text())
-                .subscribeOn(Schedulers.boundedElastic())
                 .flatMapMany(this::streamText);
     }
 

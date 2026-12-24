@@ -3,10 +3,10 @@ package com.example.aiticketassistant.application.workflow;
 import com.example.aiticketassistant.application.agent.IntentResult;
 import com.example.aiticketassistant.application.tool.ToolResult;
 import com.example.aiticketassistant.domain.knowledge.KnowledgeSearchResult;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 public class WorkflowContext {
     private final String sessionId;
@@ -14,10 +14,10 @@ public class WorkflowContext {
     private final String orderNo;
     private final String userMessage;
     private final WorkflowTrace trace = new WorkflowTrace();
-    private IntentResult intent;
-    private final List<ToolResult> toolResults = new ArrayList<>();
-    private final List<KnowledgeSearchResult> knowledgeResults = new ArrayList<>();
-    private final Map<String, Object> memory = new LinkedHashMap<>();
+    private volatile IntentResult intent;
+    private final List<ToolResult> toolResults = new CopyOnWriteArrayList<>();
+    private final List<KnowledgeSearchResult> knowledgeResults = new CopyOnWriteArrayList<>();
+    private final Map<String, Object> memory = new ConcurrentHashMap<>();
 
     public WorkflowContext(String sessionId, String customerId, String orderNo, String userMessage) {
         this.sessionId = sessionId;
@@ -33,7 +33,7 @@ public class WorkflowContext {
     }
 
     public Object recall(String key) {
-        return memory.get(key);
+        return key == null ? null : memory.get(key);
     }
 
     public String sessionId() { return sessionId; }

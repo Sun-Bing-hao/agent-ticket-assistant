@@ -3,6 +3,7 @@ package com.example.aiticketassistant.application.assistant;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentCaptor.forClass;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -165,6 +166,52 @@ class AssistantWorkflowServiceTest {
                 .contains(AssistantEventType.WORKFLOW_STARTED, AssistantEventType.AGENT_STARTED, AssistantEventType.TOOL_CALL, AssistantEventType.TRACE);
         verify(fixture.intentAgent).analyze(any(), anyString());
         verify(fixture.toolDispatcher).dispatchAll(any(), any());
+    }
+
+    @Test
+    void compositeOrderAndKnowledgeIntentRunsContextAgentsInParallel() {
+        TestFixture fixture = new TestFixture();
+        when(fixture.intentAgent.analyze(any(), anyString())).thenReturn(new IntentResult(
+                IntentType.ORDER_AND_KNOWLEDGE,
+                "订单支付异常联合诊断",
+                TicketPriority.HIGH,
+                0.93,
+                List.of(
+                        new ToolCall(ToolNames.QUERY_ORDER, Map.of("orderNo", "ORD-1001")),
+                        new ToolCall(ToolNames.SEARCH_KNOWLEDGE, Map.of("query", "支付成功未出单", "limit", 3)))));
+        when(fixture.toolDispatcher.dispatchAll(any(), any())).thenAnswer(inv -> {
+            com.example.aiticketassistant.application.workflow.WorkflowContext ctx = inv.getArgument(1);
+            List<com.example.aiticketassistant.application.tool.ToolResult> results = List.of(
+                    com.example.aiticketassistant.application.tool.ToolResult.success(ToolNames.QUERY_ORDER, Map.of("orderNo", "ORD-1001")),
+                    com.example.aiticketassistant.application.tool.ToolResult.success(ToolNames.SEARCH_KNOWLEDGE, Map.of("sources", List.of())));
+            ctx.toolResults().addAll(results);
+            return results;
+        });
+
+        java.util.concurrent.CountDownLatch bothAgentsRunning = new java.util.concurrent.CountDownLatch(2);
+        when(fixture.orderAgent.analyze(any())).thenAnswer(inv -> {
+            bothAgentsRunning.countDown();
+            assertThat(bothAgentsRunning.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            return "订单状态分析结论";
+        });
+        when(fixture.knowledgeAgent.synthesize(any())).thenAnswer(inv -> {
+            bothAgentsRunning.countDown();
+            assertThat(bothAgentsRunning.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            return "知识库检索结论";
+        });
+        when(fixture.responseAssembler.assemble(any(), eq("订单状态分析结论"), eq("知识库检索结论")))
+                .thenReturn("联合分析完成。\n");
+
+        List<AssistantEvent> events = fixture.service.stream(request("订单 ORD-1001 支付成功但没生成怎么办")).collectList().block();
+
+        assertThat(events).isNotNull();
+        assertThat(events).extracting(AssistantEvent::message).contains("上下文 Agent 正在并行分析");
+        AssistantEvent traceEvent = events.stream()
+                .filter(e -> e.type() == AssistantEventType.TRACE)
+                .findFirst()
+                .orElseThrow();
+        List<?> steps = (List<?>) traceEvent.payload().get("steps");
+        assertThat(steps).hasSize(4);
     }
 
     private static AssistantRequest request(String message) {
